@@ -15,13 +15,13 @@ import zlib
 from collections.abc import Callable, Iterator
 from itertools import chain
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, cast
 
 import polars as pl
 from polars.io.plugins import register_io_source
 
 from polars_encoding import _encodings
-from polars_encoding._rust import BadBytes
+from polars_encoding._rust import BadBytes, BadData, Reader
 
 Opener = Callable[[], IO[bytes]]
 Source = str | Path | Opener
@@ -237,11 +237,26 @@ def _label(file: Any) -> str:
 
 
 def _open(file: Any) -> IO[bytes]:
-    return file() if callable(file) else open(file, "rb")  # type: ignore[return-value]
+    return file() if callable(file) else open_path(file)  # type: ignore[return-value]
+
+
+def open_path(path: str | Path) -> IO[bytes]:
+    """Open a file. Of the compressed ones, only gzip is decompressed here."""
+    with open(path, "rb") as f:
+        is_gzip = f.read(len(_GZIP)) == _GZIP
+    return cast(IO[bytes], Reader.gzip(path)) if is_gzip else open(path, "rb")
 
 
 def _read_blocks(f: IO[bytes], label: str) -> Iterator[bytes]:
     """Read piece by piece, decompressing if the content looks compressed."""
+    try:
+        yield from _decompressed_blocks(f)
+    except (BadData, EOFError, zlib.error) as e:
+        msg = f"{label}: the compressed data is corrupt ({e})"
+        raise pl.exceptions.ComputeError(msg) from e
+
+
+def _decompressed_blocks(f: IO[bytes]) -> Iterator[bytes]:
     start = b""
     while len(start) < 4 and (more := f.read(4 - len(start))):
         start += more
@@ -271,8 +286,7 @@ def _read_blocks(f: IO[bytes], label: str) -> Iterator[bytes]:
             out.clear()
             size = min(size * 4, _MAX_READ)
     if not decoder.eof:
-        msg = f"{label}: the compressed data is truncated"
-        raise pl.exceptions.ComputeError(msg)
+        raise EOFError("truncated")
     if out:
         yield bytes(out)
 

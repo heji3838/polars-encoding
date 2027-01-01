@@ -241,12 +241,12 @@ def test_corrupt_data_is_an_error(method: int, tmp_path: Path) -> None:
         info = copy.copy(member.info)
         setattr(info, name, value)
         with replace(member, info=info).open() as f:
-            with pytest.raises(ValueError, match=r"a\.zip/a\.csv \("):
+            with pytest.raises(ValueError, match=r"wrong size|bad CRC-32"):
                 f.read()
             with pytest.raises(ValueError, match="an earlier read failed"):
                 f.read()
     path.write_bytes(good[: start + size // 2])
-    with member.open() as f, pytest.raises(ValueError, match="cannot read"):
+    with member.open() as f, pytest.raises(ValueError, match=r"truncated|wrong size"):
         f.read()
     path.write_bytes(b"x" * len(good))
     with member.open() as f, pytest.raises(ValueError, match="bad local header"):

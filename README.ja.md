@@ -44,7 +44,7 @@ sink_csv_compressed(lf, "out.zip", member="data.csv", encoding="cp932")
 
 ## 挙動
 
-- 文字コードの読み書きには `encoding_rs` を使用しています。
+- 文字コードの読み書きには `encoding_rs` を使用しています。マルチスレッドで動作します。
 - `encoding_rs` が対応していない文字コード（`cp437`・`utf-16`・`iso2022_jp` など）は Python 標準の `codecs` にフォールバックします。`codecs` はシングルスレッドで動作するため律速になります。
 - `encoding="cp932-lossy"` のように `-lossy` を付けると、読めない文字を読むときは `U+FFFD`（�）、書くときは `?` に置き換えます。
 - 列の型は、`collect` のときではなく、関数を呼んだときに推定します。
@@ -72,7 +72,7 @@ sink_csv_compressed(lf, "out.zip", member="data.csv", encoding="cp932")
 | `pl.scan_csv`（UTF-8、gzip）                    | 0.5 秒 | 0.35GB |
 | zip を展開して `pl.scan_csv`（UTF-8）           | 1.6 秒 | 0.97GB |
 | `scan_csv_compressed(encoding="cp932")`（zip）  | 0.7 秒 | 0.40GB |
-| `scan_csv_compressed(encoding="cp932")`（gzip） | 2.0 秒 | 0.44GB |
+| `scan_csv_compressed(encoding="cp932")`（gzip） | 0.8 秒 | 0.41GB |
 | `sink_csv(compression="gzip")`（UTF-8）         | 1.8 秒 | 0.26GB |
 | `sink_csv` の結果を zip にする（UTF-8）         | 3.0 秒 | 0.26GB |
 | `sink_csv_compressed(encoding="cp932")`（zip）  | 1.5 秒 | 0.26GB |

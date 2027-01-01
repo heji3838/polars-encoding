@@ -43,7 +43,7 @@ sink_csv_compressed(lf, "out.zip", member="data.csv", encoding="cp932")
 
 ## Behavior
 
-- Text is converted with `encoding_rs`.
+- Text is converted with `encoding_rs`, on several threads.
 - Encodings that `encoding_rs` does not support, such as `cp437`, `utf-16` and `iso2022_jp`, fall back to Python's built-in `codecs`. It runs on a single thread, so it becomes the bottleneck.
 - Add `-lossy` to the encoding, as in `encoding="cp932-lossy"`, to replace characters that cannot be converted: with `U+FFFD` (�) when reading and `?` when writing.
 - Column types are inferred when the function is called, not on `collect`.
@@ -68,7 +68,7 @@ sink_csv_compressed(lf, "out.zip", member="data.csv", encoding="cp932")
 | `pl.scan_csv` (UTF-8, gzip)                    | 0.5 s | 0.35 GB |
 | Extract the zip, then `pl.scan_csv` (UTF-8)    | 1.6 s | 0.97 GB |
 | `scan_csv_compressed(encoding="cp932")` (zip)  | 0.7 s | 0.40 GB |
-| `scan_csv_compressed(encoding="cp932")` (gzip) | 2.0 s | 0.44 GB |
+| `scan_csv_compressed(encoding="cp932")` (gzip) | 0.8 s | 0.41 GB |
 | `sink_csv(compression="gzip")` (UTF-8)         | 1.8 s | 0.26 GB |
 | `sink_csv`, then zip the file (UTF-8)          | 3.0 s | 0.26 GB |
 | `sink_csv_compressed(encoding="cp932")` (zip)  | 1.5 s | 0.26 GB |

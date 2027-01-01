@@ -1,8 +1,9 @@
-//! Reads a file inside a zip archive, decompressing ahead on another thread.
+//! Reads gzip files and files inside zip archives, decompressing ahead on another thread.
 
 use crate::join;
 use crc32fast::Hasher;
-use flate2::bufread::DeflateDecoder;
+use flate2::bufread::{DeflateDecoder, MultiGzDecoder};
+use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -17,14 +18,16 @@ const CHUNK: usize = 1 << 20;
 /// How many chunks to decompress ahead
 const AHEAD: usize = 32;
 
+/// How much of the file to read at once
+const BUFFER: usize = 1 << 18;
+
 const DEFLATED: u16 = 8;
+
+create_exception!(_rust, BadData, PyValueError, "Says what is wrong.");
 
 /// A file object, but only with what is needed to read from start to end.
 #[pyclass(frozen)]
-pub struct ZipReader {
-    label: String,
-    state: Mutex<State>,
-}
+pub struct Reader(Mutex<State>);
 
 struct State {
     /// The chunks, and an empty one at the end. None once closed.
@@ -101,11 +104,11 @@ fn skip_header(file: &mut File, offset: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Pass on the chunks and check them, until `send` returns false.
+/// Pass on the chunks until `send` returns false. `expected` is the size and CRC-32, for
+/// data that does not have them at the end.
 fn decompress(
     mut data: impl Read,
-    size: u64,
-    crc: u32,
+    expected: Option<(u64, u32)>,
     send: impl Fn(Vec<u8>) -> bool,
 ) -> io::Result<()> {
     let mut hasher = Hasher::new();
@@ -113,14 +116,18 @@ fn decompress(
     loop {
         let mut chunk = Vec::with_capacity(CHUNK);
         data.by_ref().take(CHUNK as u64).read_to_end(&mut chunk)?;
-        hasher.update(&chunk);
+        if expected.is_some() {
+            hasher.update(&chunk);
+        }
         total += chunk.len() as u64;
         let ended = chunk.is_empty();
-        if total > size || (ended && total < size) {
-            return Err(corrupt("wrong size"));
-        }
-        if ended && hasher.clone().finalize() != crc {
-            return Err(corrupt("bad CRC-32"));
+        if let Some((size, crc)) = expected {
+            if total > size || (ended && total < size) {
+                return Err(corrupt("wrong size"));
+            }
+            if ended && hasher.clone().finalize() != crc {
+                return Err(corrupt("bad CRC-32"));
+            }
         }
         if !send(chunk) || ended {
             return Ok(());
@@ -128,14 +135,41 @@ fn decompress(
     }
 }
 
+type Send<'a> = &'a dyn Fn(Vec<u8>) -> bool;
+
+/// Start a thread that runs `work`, which passes the chunks to its argument.
+fn start(work: impl FnOnce(Send) -> io::Result<()> + std::marker::Send + 'static) -> Reader {
+    let (sender, chunks) = sync_channel(AHEAD);
+    let worker = thread::spawn(move || {
+        if let Err(e) = work(&|chunk| sender.send(Ok(chunk)).is_ok()) {
+            let _ = sender.send(Err(e));
+        }
+    });
+    Reader(Mutex::new(State {
+        chunks: Some(chunks),
+        worker: Some(worker),
+        current: Vec::new(),
+        used: 0,
+        ended: false,
+    }))
+}
+
 #[pymethods]
-impl ZipReader {
-    /// The arguments are those in the directory of the archive. `method` has to be 0
-    /// (stored) or 8 (deflated).
-    #[new]
-    fn new(
+impl Reader {
+    /// Open a gzip file, which may have several members.
+    #[staticmethod]
+    fn gzip(path: PathBuf) -> PyResult<Self> {
+        let data = BufReader::with_capacity(BUFFER, File::open(path)?);
+        Ok(start(move |send| {
+            decompress(MultiGzDecoder::new(data), None, send)
+        }))
+    }
+
+    /// Open a file inside a zip archive. The arguments are those in the directory of the
+    /// archive. `method` has to be 0 (stored) or 8 (deflated).
+    #[staticmethod]
+    fn zip(
         path: PathBuf,
-        label: String,
         offset: u64,
         method: u16,
         compressed_size: u64,
@@ -143,32 +177,16 @@ impl ZipReader {
         crc: u32,
     ) -> PyResult<Self> {
         let mut file = File::open(path)?;
-        let (sender, chunks) = sync_channel(AHEAD);
-        let worker = thread::spawn(move || {
-            let send = |chunk| sender.send(Ok(chunk)).is_ok();
-            let result = skip_header(&mut file, offset).and_then(|()| {
-                let data = BufReader::with_capacity(1 << 18, file.take(compressed_size));
-                if method == DEFLATED {
-                    decompress(DeflateDecoder::new(data), size, crc, send)
-                } else {
-                    decompress(data, size, crc, send)
-                }
-            });
-            if let Err(e) = result {
-                let _ = sender.send(Err(e));
+        Ok(start(move |send| {
+            skip_header(&mut file, offset)?;
+            let data = BufReader::with_capacity(BUFFER, file.take(compressed_size));
+            let expected = Some((size, crc));
+            if method == DEFLATED {
+                decompress(DeflateDecoder::new(data), expected, send)
+            } else {
+                decompress(data, expected, send)
             }
-        });
-        let state = State {
-            chunks: Some(chunks),
-            worker: Some(worker),
-            current: Vec::new(),
-            used: 0,
-            ended: false,
-        };
-        Ok(ZipReader {
-            label,
-            state: Mutex::new(state),
-        })
+        }))
     }
 
     /// Return `size` bytes, or less at the end of the file.
@@ -176,17 +194,19 @@ impl ZipReader {
     fn read<'py>(&self, py: Python<'py>, size: i64) -> PyResult<Bound<'py, PyBytes>> {
         let size = usize::try_from(size).unwrap_or(usize::MAX);
         let taken = py
-            .detach(|| self.state.lock().unwrap().take(size))
+            .detach(|| self.0.lock().unwrap().take(size))
             .map_err(|e| {
-                let label = &self.label;
-                PyValueError::new_err(format!("cannot read from zip archive: {label} ({e})"))
+                BadData::new_err(match e.kind() {
+                    io::ErrorKind::UnexpectedEof => "truncated".to_owned(),
+                    _ => e.to_string(),
+                })
             })?;
         let parts: Vec<&[u8]> = taken.iter().map(|(chunk, a, b)| &chunk[*a..*b]).collect();
         join(py, &parts)
     }
 
     fn close(&self, py: Python<'_>) {
-        py.detach(|| self.state.lock().unwrap().close());
+        py.detach(|| self.0.lock().unwrap().close());
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {

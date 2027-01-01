@@ -11,7 +11,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import IO, cast
 
-from polars_encoding._rust import ZipReader
+from polars_encoding._rust import Reader
 
 UTF8_FLAG = 0x800  # the name is marked as UTF-8
 ENCRYPTED_FLAG = 0x1
@@ -39,12 +39,11 @@ class ZipMember:
         """Open the file, so that this can be passed to scan_csv_encoding."""
         return cast(IO[bytes], self.open())
 
-    def open(self) -> ZipReader:
+    def open(self) -> Reader:
         """Open the file for reading, decompressing on the way."""
         info = self.info
-        return ZipReader(
+        return Reader.zip(
             self.zip_path,
-            self.label,
             info.header_offset,
             info.compress_type,
             info.compress_size,

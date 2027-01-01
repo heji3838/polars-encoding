@@ -12,7 +12,13 @@ from typing import IO, Any, cast
 import polars as pl
 
 from polars_encoding._deflate import ParallelDeflate
-from polars_encoding._scan import Opener, is_compressed, register, scan_csv_encoding
+from polars_encoding._scan import (
+    Opener,
+    is_compressed,
+    open_path,
+    register,
+    scan_csv_encoding,
+)
 from polars_encoding._sink import replacing, sink_csv_encoding
 from polars_encoding._zip_members import ZipMember, expand_source, find_members
 
@@ -39,7 +45,7 @@ class _CompressedFile:
         return self.path.as_posix()
 
     def __call__(self) -> IO[bytes]:
-        return open(self.path, "rb")
+        return open_path(self.path)
 
 
 def scan_csv_compressed(
