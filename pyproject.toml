@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Read and write CSV files that are not UTF-8 with Polars, lazily and in little memory"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES.txt"]
 requires-python = ">=3.10"
 keywords = ["polars", "csv", "encoding", "cp932", "shift-jis", "windows-1252", "zip"]
 classifiers = [
@@ -47,6 +47,6 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "PIE", "RUF"]
 
 [tool.pyright]
 typeCheckingMode = "standard"
-include = ["src", "tests"]
+include = ["src", "tests", "tools"]
 venvPath = "."
 venv = ".venv"
