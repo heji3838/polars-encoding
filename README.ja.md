@@ -10,10 +10,10 @@ UTF-8 以外の CSV を遅延読み込みする [Polars](https://pola.rs)  plugi
 ## インストール
 
 ```bash
-pip install git+https://github.com/heji3838/polars-encoding
+pip install polars-encoding
 ```
 
-Python 3.10 以上、Polars 1.43.2 以上が必要です。上の方法でインストールするには [Rust](https://rustup.rs) も必要です。
+Python 3.10 以上、Polars 1.43.2 以上が必要です。
 
 ## 使い方
 

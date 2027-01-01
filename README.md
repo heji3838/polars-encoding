@@ -10,10 +10,10 @@ A [Polars](https://pola.rs) plugin that lazily reads CSV files that are not UTF-
 ## Installation
 
 ```bash
-pip install git+https://github.com/heji3838/polars-encoding
+pip install polars-encoding
 ```
 
-Requires Python 3.10 or later and Polars 1.43.2 or later. Installing it this way also requires [Rust](https://rustup.rs).
+Requires Python 3.10 or later and Polars 1.43.2 or later.
 
 ## Usage
 
