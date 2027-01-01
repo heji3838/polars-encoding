@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import contextlib
+import copy
+import io
+import random
 import unicodedata
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from polars_encoding._zip_members import find_members
+from polars_encoding import scan_csv_compressed
+from polars_encoding._zip_members import ZipMember, find_members
 
 BODY = b"ID,v\n1,10\n"
 
@@ -147,6 +153,10 @@ def test_unreadable(tmp_path: Path) -> None:
         find_members(patch(make(tmp_path / "e.zip", ["a.csv"]), 6, 8, 1))
     with pytest.raises(ValueError, match=r"method 9 \(Deflate64\)"):
         find_members(patch(make(tmp_path / "f.zip", ["a.csv"]), 8, 10, 9))
+    with zipfile.ZipFile(tmp_path / "g.zip", "w", zipfile.ZIP_BZIP2) as z:
+        z.writestr("a.csv", BODY)
+    with pytest.raises(ValueError, match=r"method 12 \(bzip2\)"):
+        find_members(tmp_path / "g.zip")
 
 
 def test_open_twice(tmp_path: Path) -> None:
@@ -155,3 +165,114 @@ def test_open_twice(tmp_path: Path) -> None:
     with member.open() as f, member.open() as g:
         assert (f.read(3), g.read(), f.read()) == (BODY[:3], BODY, BODY[3:])
     path.unlink()  # fails on Windows if the archive is still open
+
+
+METHODS = [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED]
+
+
+def archive(path: Path, data: bytes, method: int) -> ZipMember:
+    with zipfile.ZipFile(path, "w", method) as z:
+        z.writestr("a.csv", data)
+    return find_members(path)[0]
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("size", [0, 1, 1 << 20, (1 << 20) + 1, 5_000_000])
+def test_read(method: int, size: int, tmp_path: Path) -> None:
+    rng = random.Random(size)
+    unit = rng.randbytes(1000) + b"a,1\n" * 500
+    data = (unit * (size // len(unit) + 1))[:size]
+    member = archive(tmp_path / "a.zip", data, method)
+    with member.open() as f:
+        assert f.read() == data
+        assert f.read() == f.read(5) == b""
+    with member.open() as f:
+        out = []
+        while len(b"".join(out)) < size:
+            n = rng.choice([0, 1, 4, 99_999, 1 << 20, 3_000_000])
+            out.append(f.read(n))
+            assert len(out[-1]) == min(n, size - sum(map(len, out[:-1])))
+        assert b"".join(out) == data
+        assert f.read(1) == b""
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_unusual_layout(method: int, tmp_path: Path) -> None:
+    """Data before the archive, a 64-bit header, and sizes that follow the data."""
+    path = tmp_path / "a.zip"
+
+    class Unseekable(io.BytesIO):
+        def seekable(self) -> bool:
+            return False
+
+        def tell(self) -> int:
+            raise OSError
+
+    buffer = Unseekable()
+    with zipfile.ZipFile(buffer, "w", method) as z:
+        with z.open("b.txt", "w") as f:
+            f.write(b"x" * 1000)
+        with z.open("a.csv", "w", force_zip64=True) as f:
+            f.write(BODY)
+    path.write_bytes(b"#!/bin/sh\n" + buffer.getvalue())
+    with find_members(path)[0].open() as f:
+        assert f.read() == BODY
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_corrupt_data_is_an_error(method: int, tmp_path: Path) -> None:
+    """Damaged data never looks like a shorter or a different file."""
+    rng = random.Random(0)
+    data = b"".join(b"%d,%d\n" % (i, rng.random() * 1e6) for i in range(5000))
+    path = tmp_path / "a.zip"
+    member = archive(path, data, method)
+    good = path.read_bytes()
+    size = member.info.compress_size
+    start = good.index(b"a.csv") + len(b"a.csv")
+    for _ in range(300):
+        bad = bytearray(good)
+        bad[start + rng.randrange(size)] ^= 1 << rng.randrange(8)
+        path.write_bytes(bad)
+        # A few bits of the compressed data do not matter
+        with member.open() as f, contextlib.suppress(ValueError):
+            assert f.read() == data
+    path.write_bytes(good)
+    for name, value in (("CRC", 1), ("file_size", 9), ("file_size", 10**6)):
+        info = copy.copy(member.info)
+        setattr(info, name, value)
+        with replace(member, info=info).open() as f:
+            with pytest.raises(ValueError, match=r"a\.zip/a\.csv \("):
+                f.read()
+            with pytest.raises(ValueError, match="an earlier read failed"):
+                f.read()
+    path.write_bytes(good[: start + size // 2])
+    with member.open() as f, pytest.raises(ValueError, match="cannot read"):
+        f.read()
+    path.write_bytes(b"x" * len(good))
+    with member.open() as f, pytest.raises(ValueError, match="bad local header"):
+        f.read()
+
+
+@pytest.mark.parametrize("read", [0, 10, 40_000_000])
+@pytest.mark.parametrize("close", [True, False])
+def test_stop_early(read: int, close: bool, tmp_path: Path) -> None:
+    """Closing stops the thread that decompresses ahead, and releases the archive."""
+    path = tmp_path / "a.zip"
+    member = archive(path, bytes(100_000_000), zipfile.ZIP_DEFLATED)
+    f = member.open()
+    assert len(f.read(read)) == read
+    if close:
+        f.close()
+        f.close()
+        with pytest.raises(ValueError, match="closed"):
+            f.read(1)
+    del f
+    path.unlink()  # fails on Windows if the archive is still open
+
+
+def test_query_that_stops_early(tmp_path: Path) -> None:
+    path = tmp_path / "a.zip"
+    archive(path, b"a,b\n" + b"1,2\n" * 20_000_000, zipfile.ZIP_DEFLATED)
+    lf = scan_csv_compressed(path)
+    assert lf.head(3).collect().shape == (3, 2)
+    path.unlink()

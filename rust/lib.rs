@@ -1,6 +1,8 @@
 //! Converts text to and from UTF-8 with `encoding_rs`, on several threads, and cuts CSV
 //! text at the end of a row.
 
+mod zip;
+
 use encoding_rs::{DecoderResult, EncoderResult};
 use memchr::memmem::Finder;
 use memchr::{memchr_iter, memrchr};
@@ -403,5 +405,6 @@ fn join<'py>(py: Python<'py>, texts: &[&[u8]]) -> PyResult<Bound<'py, PyBytes>> 
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("BadBytes", m.py().get_type::<BadBytes>())?;
     m.add("BadCharacter", m.py().get_type::<BadCharacter>())?;
-    m.add_class::<Encoding>()
+    m.add_class::<Encoding>()?;
+    m.add_class::<zip::ZipReader>()
 }

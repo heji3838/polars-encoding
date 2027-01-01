@@ -75,7 +75,8 @@ def scan_csv_compressed(
 
     Notes
     -----
-    Encrypted zip archives and those compressed with Deflate64 cannot be read.
+    Zip archives that are encrypted, or compressed with another method than the usual
+    Deflate, cannot be read.
 
     zstd requires Python 3.14 or later, unless the files are UTF-8 and are read without
     any zip archives.

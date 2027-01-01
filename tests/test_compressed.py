@@ -171,7 +171,7 @@ def test_corrupt_archive(tmp_path: Path) -> None:
     data[90] ^= 0xFF
     path.write_bytes(data)
     with pytest.raises(
-        Exception, match=r"corrupt data in zip archive: .*a\.zip/a\.csv"
+        Exception, match=r"cannot read from zip archive: .*a\.zip/a\.csv"
     ):
         scan_csv_compressed(path, encoding="cp932").collect()
 

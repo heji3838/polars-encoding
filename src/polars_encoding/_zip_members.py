@@ -3,28 +3,23 @@
 from __future__ import annotations
 
 import glob
-import io
 import unicodedata
 import zipfile
-import zlib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import IO, cast
 
+from polars_encoding._rust import ZipReader
+
 UTF8_FLAG = 0x800  # the name is marked as UTF-8
 ENCRYPTED_FLAG = 0x1
 AES_METHOD = 99
 MAX_LISTED = 20
 
-READABLE_METHODS = {
-    zipfile.ZIP_STORED,
-    zipfile.ZIP_DEFLATED,
-    zipfile.ZIP_BZIP2,
-    zipfile.ZIP_LZMA,
-    getattr(zipfile, "ZIP_ZSTANDARD", zipfile.ZIP_STORED),  # Python 3.14 or later
-}
+READABLE_METHODS = {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+OTHER_METHODS = {9: "Deflate64", 12: "bzip2", 14: "LZMA", 93: "zstd"}
 
 
 @dataclass(frozen=True)
@@ -42,35 +37,20 @@ class ZipMember:
 
     def __call__(self) -> IO[bytes]:
         """Open the file, so that this can be passed to scan_csv_encoding."""
-        return self.open()
+        return cast(IO[bytes], self.open())
 
-    def open(self) -> IO[bytes]:
+    def open(self) -> ZipReader:
         """Open the file for reading, decompressing on the way."""
-        # The archive stays open until the returned file is closed
-        with zipfile.ZipFile(self.zip_path) as zf:
-            return cast(IO[bytes], _MemberReader(zf.open(self.info), self.label))
-
-
-class _MemberReader(io.BufferedIOBase):
-    """Names the file when the archive turns out to be corrupt while reading."""
-
-    def __init__(self, file: IO[bytes], label: str) -> None:
-        self._file = file
-        self._label = label
-
-    def readable(self) -> bool:
-        return True
-
-    def read(self, size: int | None = -1, /) -> bytes:
-        try:
-            return self._file.read(-1 if size is None else size)
-        except (zipfile.BadZipFile, zlib.error, EOFError) as e:
-            msg = f"corrupt data in zip archive: {self._label} ({e})"
-            raise ValueError(msg) from e
-
-    def close(self) -> None:
-        self._file.close()
-        super().close()
+        info = self.info
+        return ZipReader(
+            self.zip_path,
+            self.label,
+            info.header_offset,
+            info.compress_type,
+            info.compress_size,
+            info.file_size,
+            info.CRC,
+        )
 
 
 def find_members(
@@ -229,7 +209,7 @@ def _check_readable(m: ZipMember) -> None:
     if m.info.flag_bits & ENCRYPTED_FLAG or method == AES_METHOD:
         reason = "encrypted zip archives are not supported"
     elif method not in READABLE_METHODS:
-        name = "Deflate64" if method == 9 else "unknown"
+        name = OTHER_METHODS.get(method, "unknown")
         reason = f"unsupported compression method {method} ({name})"
     else:
         return
