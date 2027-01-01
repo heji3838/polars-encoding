@@ -57,4 +57,4 @@ sink_csv_encoding(lf, "out.csv", encoding="cp932")
 
 ## License
 
-MIT
+Licensed under the MIT License
