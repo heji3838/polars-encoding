@@ -2,9 +2,9 @@
 
 A [Polars](https://pola.rs) plugin that lazily reads CSV files that are not UTF-8.
 
-- `scan_csv_encoding`: reads CSV files in cp932 or any other text encoding known to Python, with the same usage as `pl.scan_csv`
+- `scan_csv_encoding`: reads CSV files in any text encoding known to Python, with the same usage as `pl.scan_csv`
+- `sink_csv_encoding`: writes CSV files, with the same usage as `LazyFrame.sink_csv`
 - `scan_csv_compressed`: lazily reads compressed CSV files (zip, gzip, zlib and zstd), extracting them piece by piece
-- `sink_csv_encoding`: writes CSV files in cp932 and other encodings, with the same usage as `LazyFrame.sink_csv`
 
 ## Installation
 

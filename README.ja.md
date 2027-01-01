@@ -2,9 +2,9 @@
 
 UTF-8 以外の CSV を遅延読み込みする [Polars](https://pola.rs)  plugin です。
 
-- `scan_csv_encoding`：`pl.scan_csv` と同じ使い方で、cp932 など Python が扱える文字コードの CSV を読み込む
+- `scan_csv_encoding`：`pl.scan_csv` と同じ使い方で、Python が扱える文字コードの CSV を読み込む
+- `sink_csv_encoding`：`LazyFrame.sink_csv` と同じ使い方で CSV に書き込む
 - `scan_csv_compressed`：圧縮された CSV（zip・gzip・zlib・zstd）を、部分的に展開しながら遅延読み込みする
-- `sink_csv_encoding`：`LazyFrame.sink_csv` と同じ使い方で、cp932 などの CSV に書き込む
 
 ## インストール
 
