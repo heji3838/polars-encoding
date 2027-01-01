@@ -16,7 +16,7 @@ Read and write CSV files that are not UTF-8 with [Polars](https://pola.rs), lazi
 pip install git+https://github.com/heji3838/polars-encoding
 ```
 
-Requires Python 3.10 and Polars 1.43.2 or later.
+Requires Python 3.10 and Polars 1.43.2 or later. Installing it this way also requires [Rust](https://rustup.rs).
 
 ## Usage
 
@@ -71,20 +71,22 @@ A wrong encoding does not always cause an error, so look at the first rows with 
 
 ## Performance
 
-A query with a filter and a group-by on a cp932 file of 564 MB, and writing a cp932 file of 415 MB:
+A query with a filter and a group-by on a file of 8 million rows (627 MB in cp932, 763 MB in UTF-8), and writing a file of 8 million rows (431 MB in cp932, 567 MB in UTF-8):
 
 | | Time | Peak memory |
 |---|---|---|
-| `pl.read_csv(encoding="cp932")` | 2.3 s | 1.9 GB |
-| `scan_csv_encoding` | 3.1 s | 0.55 GB |
-| `write_csv()`, then encode | 2.7 s | 1.4 GB |
-| `sink_csv_encoding` | 1.6 s | 0.26 GB |
+| `pl.scan_csv` (UTF-8 file) | 0.3 s | 1.0 GB |
+| `pl.read_csv(encoding="cp932")` | 2.4 s | 2.0 GB |
+| `scan_csv_encoding(encoding="cp932")` | 0.7 s | 0.37 GB |
+| `sink_csv` (writing UTF-8) | 0.3 s | 0.25 GB |
+| `write_csv()`, then encode as cp932 | 2.8 s | 1.4 GB |
+| `sink_csv_encoding(encoding="cp932")` | 1.6 s | 0.26 GB |
 
 If you read the same file many times, converting it to UTF-8 or Parquet once is faster.
 
 ## How it works
 
-The file is read in pieces. Each piece is decoded, cut at a row boundary and passed to `pl.scan_csv`, so parsing and type inference are done by Polars itself. It uses the [IO plugins](https://docs.pola.rs/user-guide/plugins/io_plugins/) of Polars, which are marked as unstable. The tests compare the results with those of `pl.scan_csv` and `sink_csv` on the same data in UTF-8.
+The file is read in pieces. Each piece is decoded, cut at a row boundary and passed to `pl.scan_csv`, so parsing and type inference are done by Polars itself. For most encodings, the text is converted in parallel by Rust, with tables made from Python's `codecs`, so the result is the same as in Python. Writing, and some encodings such as `euc_jp`, `utf-16` and `iso2022_jp`, use `codecs` directly, which is slower. It uses the [IO plugins](https://docs.pola.rs/user-guide/plugins/io_plugins/) of Polars, which are marked as unstable. The tests compare the results with those of `pl.scan_csv` and `sink_csv` on the same data in UTF-8.
 
 ## License
 

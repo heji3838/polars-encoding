@@ -20,6 +20,9 @@ from typing import IO, Any
 import polars as pl
 from polars.io.plugins import register_io_source
 
+from polars_encoding import _fast
+from polars_encoding._rust import BadByte
+
 Opener = Callable[[], IO[bytes]]
 Source = str | Path | Opener
 
@@ -308,6 +311,7 @@ class _Reader:
         self.quote = (self._get("quote_char") or "").encode()
         self.comment = (self._get("comment_prefix") or "").encode()
         self.line = 1  # line of the file where the current piece starts
+        self.header = b""  # a placeholder for all pieces but the first
 
     def _get(self, name: str) -> Any:
         return self.options.get(name, _PARAMS[name].default)
@@ -341,10 +345,10 @@ class _Reader:
         head = {k: v for k, v in self.options.items() if k not in _TYPING}
         body = {k: v for k, v in head.items() if k not in _HEAD_ONLY}
         names = list(schema)
-        header = b""
+        self.header = b""
         self.line = 1
-        for chunk in self._chunks(file):
-            if not header:
+        for chunk, lines in self._chunks(file):
+            if not self.header:
                 args = head
                 if self._file_names(chunk, head) == names:
                     # Renaming options cannot be combined with `schema`, so pass the
@@ -357,13 +361,11 @@ class _Reader:
                 columns = self._get("separator").join(
                     f"{mark}{i}" for i in range(len(names))
                 )
-                header = columns.encode() + self.eol
+                self.header = columns.encode() + self.eol
                 yield pl.scan_csv(chunk, schema=schema, **args)
             else:
-                yield pl.scan_csv(
-                    header + chunk, schema=schema, new_columns=names, **body
-                )
-            self.line += chunk.count(self.eol)
+                yield pl.scan_csv(chunk, schema=schema, new_columns=names, **body)
+            self.line += lines
 
     def _file_names(self, chunk: bytes, head: dict[str, Any]) -> list[str]:
         """Return the column names of a file, after any renaming options."""
@@ -380,21 +382,41 @@ class _Reader:
             )
             raise pl.exceptions.ComputeError(msg) from e
 
-    def _chunks(self, file: Any) -> Iterator[bytes]:
+    def _chunks(self, file: Any) -> Iterator[tuple[bytes, int]]:
+        """Return pieces that end at a row boundary, and their number of lines.
+
+        All but the first start with `self.header`.
+        """
         buf = b""
         started = False  # whether the header has been passed on
-        for text in self._utf8(file):
-            buf += text
-            if not started and self._rows_end(buf, self._head_rows()) is None:
-                continue
-            start = 0 if started else self._skip_lines_end(buf)
-            end = self._last_row_end(buf, start)
-            if end > start:
-                started = True
-                yield buf[:end]
-                buf = buf[end:]
+        # Comments may contain quotes that do not count, which Rust does not handle
+        cut = not (self.comment and self.quote)
+        with _open(file) as f:
+            text = _Text(self.codec, self.errors, self.eol, _label(file))
+            # The empty piece at the end tells the decoder to finish
+            for raw in chain(_read_blocks(f, _label(file)), [b""]):
+                if started and cut:
+                    done = text.rows(raw, self.header, buf, self.quote)
+                    if done is not None:
+                        piece, buf, lines = done
+                        if piece:
+                            yield piece, lines
+                        continue
+                new = text.convert(raw)
+                if not new:
+                    continue
+                buf += new
+                if not started and self._rows_end(buf, self._head_rows()) is None:
+                    continue
+                start = 0 if started else self._skip_lines_end(buf)
+                end = self._last_row_end(buf, start)
+                if end > start:
+                    head = self.header if started else b""
+                    started = True
+                    yield head + buf[:end], buf.count(self.eol, 0, end)
+                    buf = buf[end:]
         if buf or not started:
-            yield buf
+            yield (self.header if started else b"") + buf, buf.count(self.eol)
 
     # --- row boundaries ---
 
@@ -480,27 +502,92 @@ class _Reader:
 
     def _utf8(self, file: Any) -> Iterator[bytes]:
         """Read the file piece by piece and convert it to UTF-8."""
-        decoder = codecs.getincrementaldecoder(self.codec)(self.errors)
-        line = 1
         with _open(file) as f:
+            text = _Text(self.codec, self.errors, self.eol, _label(file))
             # The empty piece at the end tells the decoder to finish
             for raw in chain(_read_blocks(f, _label(file)), [b""]):
-                state = decoder.getstate()
-                try:
-                    text = decoder.decode(raw, final=not raw)
-                except UnicodeDecodeError as e:
-                    # Decode the good part again to find the line number
-                    decoder.setstate(state)
-                    pending = len(e.object) - len(raw)
-                    good = decoder.decode(raw[: max(e.start - pending, 0)])
-                    line += good.count(self.eol.decode())
-                    bad = e.object[e.start : e.end].hex(" ")
-                    msg = (
-                        f"{_label(file)}, line {line}: cannot decode byte {bad} as "
-                        f"{self.codec}. Check the encoding, or use "
-                        f'encoding="{self.codec}-lossy" to replace such bytes.'
-                    )
-                    raise pl.exceptions.ComputeError(msg) from e
-                line += text.count(self.eol.decode())
-                if text:
-                    yield text.encode()
+                if out := text.convert(raw):
+                    yield out
+
+
+class _Text:
+    """Converts the blocks of a file to UTF-8.
+
+    The encoding decides whether Rust or Python does this, for the whole file.
+    """
+
+    def __init__(self, codec: str, errors: str, eol: bytes, label: str) -> None:
+        self.codec = codec
+        self.replace = errors == "replace"
+        self.eol = eol
+        self.label = label
+        self.line = 1  # line of the file where the next block starts
+        self.fast = _fast.decoder(codec) if len(eol) == 1 else None
+        self.pending = b""  # for Rust, the first byte of a pair that was cut
+        self.decoder = codecs.getincrementaldecoder(codec)(errors)
+
+    def rows(
+        self, raw: bytes, head: bytes, left: bytes, quote: bytes
+    ) -> tuple[bytes, bytes, int] | None:
+        """Convert, and cut at the end of the last complete row.
+
+        Return `head` and the rows, the text after them, and the number of lines. None
+        if Rust cannot do this.
+        """
+        if self.fast is None or not raw:
+            return None
+        try:
+            piece, left, self.pending, lines, converted = self.fast.rows(
+                head,
+                left,
+                self.pending,
+                raw,
+                self.replace,
+                self.eol[0],
+                quote[0] if quote else None,
+                _fast.THREADS,
+            )
+        except BadByte as e:
+            raise self._error(*e.args) from None
+        self.line += converted
+        return piece, left, lines
+
+    def convert(self, raw: bytes) -> bytes:
+        """Convert a block. An empty block means that the file has ended."""
+        if self.fast is None:
+            return self._convert_in_python(raw)
+        if not raw:
+            if not self.pending:
+                return b""
+            if not self.replace:
+                raise self._error(0, self.pending)
+            return "\ufffd".encode()
+        try:
+            out, self.pending, lines = self.fast.decode(
+                self.pending, raw, self.replace, self.eol[0], _fast.THREADS
+            )
+        except BadByte as e:
+            raise self._error(*e.args) from None
+        self.line += lines
+        return out
+
+    def _convert_in_python(self, raw: bytes) -> bytes:
+        eol = self.eol.decode()
+        state = self.decoder.getstate()
+        try:
+            text = self.decoder.decode(raw, final=not raw)
+        except UnicodeDecodeError as e:
+            # Decode the good part again to find the line number
+            self.decoder.setstate(state)
+            before = len(e.object) - len(raw)
+            good = self.decoder.decode(raw[: max(e.start - before, 0)])
+            raise self._error(good.count(eol), e.object[e.start : e.end]) from e
+        self.line += text.count(eol)
+        return text.encode()
+
+    def _error(self, lines: int, bad: bytes) -> pl.exceptions.ComputeError:
+        return pl.exceptions.ComputeError(
+            f"{self.label}, line {self.line + lines}: cannot decode byte "
+            f"{bad.hex(' ')} as {self.codec}. Check the encoding, or use "
+            f'encoding="{self.codec}-lossy" to replace such bytes.'
+        )

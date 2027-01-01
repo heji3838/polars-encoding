@@ -10,6 +10,7 @@ keywords = ["polars", "csv", "encoding", "cp932", "shift-jis", "windows-1252", "
 classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
     "Typing :: Typed",
 ]
 dependencies = ["polars>=1.43.2"]
@@ -19,8 +20,17 @@ Repository = "https://github.com/heji3838/polars-encoding"
 Issues = "https://github.com/heji3838/polars-encoding/issues"
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[tool.maturin]
+python-source = "src"
+module-name = "polars_encoding._rust"
+features = ["pyo3/extension-module"]
+
+[tool.uv]
+# Build again when the Rust code changes
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "rust/**/*.rs" }]
 
 [dependency-groups]
 dev = [
