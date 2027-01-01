@@ -1,0 +1,232 @@
+"""Write CSV files that are not UTF-8.
+
+Polars writes UTF-8 to a file object that converts the text on the way.
+"""
+
+from __future__ import annotations
+
+import codecs
+import gzip
+import importlib
+import inspect
+import io
+import os
+import shutil
+import uuid
+from contextlib import ExitStack
+from pathlib import Path
+from typing import IO, Any
+
+import polars as pl
+
+from polars_encoding._scan import parse_encoding
+
+_PARAMS = inspect.signature(pl.LazyFrame.sink_csv).parameters
+_UNSUPPORTED = ("storage_options", "credential_provider", "lazy")
+_SUFFIXES = {"gzip": (".gz",), "zstd": (".zst", ".zstd")}
+
+
+def sink_csv_encoding(
+    lf: pl.LazyFrame | pl.DataFrame,
+    path: str | Path | IO[bytes],
+    *,
+    encoding: str = "utf8",
+    **options: Any,
+) -> None:
+    """
+    Write a CSV file in any text encoding known to Python.
+
+    Apart from the parameters below, this takes the same options as
+    :meth:`polars.LazyFrame.sink_csv`, with the same names, defaults and meaning.
+
+    Parameters
+    ----------
+    lf
+        The data to write.
+    path
+        A path, or a binary file object to write to.
+    encoding
+        The encoding of the file, such as `"cp932"` or `"cp1252"`. By default,
+        characters that the encoding does not have raise an error that gives the line
+        number. Add `-lossy`, as in `"cp932-lossy"`, to replace them with `?` instead.
+    options
+        Options of :meth:`polars.LazyFrame.sink_csv`. `storage_options`,
+        `credential_provider` and `lazy` are not supported.
+
+    Notes
+    -----
+    The data is written to a temporary file in the same directory, which replaces
+    `path` only when everything has been written. If writing fails, an existing file
+    is left as it was. It is also safe to write to the file that is being read.
+
+    Python's cp932 writes the wave dash (U+301C) as the fullwidth tilde (U+FF5E), so
+    it does not come back as the same character.
+
+    Examples
+    --------
+    >>> sink_csv_encoding(lf, "data.csv", encoding="cp932")  # doctest: +SKIP
+    """
+    for name in options:
+        if name in _UNSUPPORTED:
+            msg = f"sink_csv_encoding() does not support the option {name!r}"
+            raise ValueError(msg)
+        if name not in _PARAMS or name in ("self", "path"):
+            msg = f"sink_csv_encoding() got an unexpected keyword argument {name!r}"
+            raise TypeError(msg)
+    codec, errors = parse_encoding(encoding)
+    if options.get("include_bom"):
+        _check_bom(codec, encoding)
+    lf = lf.lazy()
+
+    if not isinstance(path, (str, Path)):
+        if not hasattr(path, "write"):
+            msg = (
+                "path must be a path or a binary file object, "
+                f"not {type(path).__name__}"
+            )
+            raise TypeError(msg)
+        _write(lf, path, codec, errors, options)
+        return
+
+    compression = options.get("compression", "uncompressed")
+    if options.pop("check_extension", True):
+        _check_extension(str(path), compression)
+    target = Path(os.path.realpath(os.path.expanduser(path)))
+    if options.pop("mkdir", False):
+        target.parent.mkdir(parents=True, exist_ok=True)
+    sync = options.pop("sync_on_close", None)
+
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with open(temporary, "xb") as f:
+            _write(lf, f, codec, errors, options)
+            if sync is not None:
+                f.flush()
+                os.fsync(f.fileno())
+        if target.exists():
+            shutil.copymode(target, temporary)
+        try:
+            os.replace(temporary, target)
+        except PermissionError as e:
+            msg = (
+                f"could not replace {target}. Check that no other program has it open. "
+                "The existing file was not changed."
+            )
+            raise PermissionError(msg) from e
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _check_bom(codec: str, encoding: str) -> None:
+    if codec in ("utf-16", "utf-32", "utf-8-sig"):
+        msg = f"{encoding!r} always writes a BOM, so include_bom is not needed"
+        raise ValueError(msg)
+    try:
+        "\ufeff".encode(codec)
+    except UnicodeEncodeError as e:
+        msg = f"{encoding!r} has no BOM, so include_bom cannot be used"
+        raise ValueError(msg) from e
+
+
+def _check_extension(path: str, compression: str) -> None:
+    """Check that the extension matches the compression, by the rules of Polars."""
+    if compression == "uncompressed":
+        if path.endswith((".gz", ".zst", ".zstd")):
+            msg = f"set `compression` to write a compressed file: {path}"
+        else:
+            return
+    elif path.endswith(_SUFFIXES.get(compression, ("",))):
+        return
+    else:
+        expected = _SUFFIXES[compression][0]
+        msg = f"expected the extension {expected} for {compression}: {path}"
+    msg += " (set check_extension=False to write it anyway)"
+    raise pl.exceptions.InvalidOperationError(msg)
+
+
+def _write(
+    lf: pl.LazyFrame, f: IO[bytes], codec: str, errors: str, options: dict[str, Any]
+) -> None:
+    if codec == "utf-8":
+        lf.sink_csv(f, **options)
+        return
+
+    # Compression has to come after the conversion, so it cannot be left to Polars
+    options = dict(options)
+    compression = options.pop("compression", "uncompressed")
+    level = options.pop("compression_level", None)
+    with ExitStack() as stack:
+        out: Any = f
+        if compression == "gzip":
+            level = 6 if level is None else level
+            out = stack.enter_context(
+                gzip.GzipFile(filename="", mode="wb", fileobj=f, compresslevel=level)
+            )
+        elif compression == "zstd":
+            out = stack.enter_context(_zstd_file(f, level))
+        elif compression != "uncompressed":
+            msg = (
+                "compression must be 'uncompressed', 'gzip' or 'zstd', "
+                f"not {compression!r}"
+            )
+            raise ValueError(msg)
+        end = options.get("line_terminator", _PARAMS["line_terminator"].default)
+        writer: Any = _Transcoder(out, codec, errors, end)
+        try:
+            lf.sink_csv(writer, **options)
+        except Exception as e:
+            # Polars wraps errors from the file object in OSError. Show the original
+            if writer.error is not None:
+                raise writer.error from e
+            raise
+        writer.finish()
+
+
+def _zstd_file(f: IO[bytes], level: int | None) -> Any:
+    try:
+        zstd = importlib.import_module("compression.zstd")
+    except ImportError as e:
+        msg = "writing zstd-compressed files requires Python 3.14 or later"
+        raise ValueError(msg) from e
+    return zstd.ZstdFile(f, "wb", level=level)
+
+
+class _Transcoder(io.RawIOBase):
+    """A file object that takes UTF-8 and writes another encoding to `out`."""
+
+    def __init__(self, out: IO[bytes], codec: str, errors: str, end: str) -> None:
+        self.out = out
+        self.codec = codec
+        self.end = end
+        self.line = 1
+        self.error: Exception | None = None
+        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self.encoder = codecs.getincrementalencoder(codec)(errors)
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any, /) -> int:
+        raw = bytes(data)
+        text = self.decoder.decode(raw)
+        try:
+            self.out.write(self.encoder.encode(text))
+        except UnicodeEncodeError as e:
+            bad = e.object[e.start]
+            line = self.line + e.object.count(self.end, 0, e.start)
+            before = e.object[max(e.start - 10, 0) : e.start]
+            msg = (
+                f"line {line} of the output: {self.codec} has no character {bad!r} "
+                f"(U+{ord(bad):04X}), found after {before!r}. Use "
+                f'encoding="{self.codec}-lossy" to replace such characters with "?".'
+            )
+            self.error = pl.exceptions.ComputeError(msg)
+            raise self.error from e
+        except Exception as e:
+            self.error = e
+            raise
+        self.line += text.count(self.end)
+        return len(raw)
+
+    def finish(self) -> None:
+        self.out.write(self.encoder.encode("", final=True))

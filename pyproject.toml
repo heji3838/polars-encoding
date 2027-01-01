@@ -1,0 +1,42 @@
+[project]
+name = "polars-encoding"
+version = "0.1.0"
+description = "Read and write CSV files that are not UTF-8 with Polars, lazily and in little memory"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+keywords = ["polars", "csv", "encoding", "cp932", "shift-jis", "windows-1252", "zip"]
+classifiers = [
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Typing :: Typed",
+]
+dependencies = ["polars>=1.43.2"]
+
+[project.urls]
+Repository = "https://github.com/heji3838/polars-encoding"
+Issues = "https://github.com/heji3838/polars-encoding/issues"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+    "pytest>=8",
+    "ruff>=0.15",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "PIE", "RUF"]
+
+[tool.pyright]
+typeCheckingMode = "standard"
+include = ["src", "tests"]
+venvPath = "."
+venv = ".venv"
