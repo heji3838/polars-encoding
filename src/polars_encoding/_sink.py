@@ -13,13 +13,15 @@ import io
 import os
 import shutil
 import uuid
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import IO, Any
 
 import polars as pl
 
 from polars_encoding import _encodings
+from polars_encoding._deflate import ParallelDeflate
 from polars_encoding._rust import BadCharacter
 from polars_encoding._scan import parse_encoding
 
@@ -94,16 +96,22 @@ def sink_csv_encoding(
     compression = options.get("compression", "uncompressed")
     if options.pop("check_extension", True):
         _check_extension(str(path), compression)
-    target = Path(os.path.realpath(os.path.expanduser(path)))
-    if options.pop("mkdir", False):
-        target.parent.mkdir(parents=True, exist_ok=True)
-    sync = options.pop("sync_on_close", None)
+    mkdir, sync = options.pop("mkdir", False), options.pop("sync_on_close", None)
+    with replacing(path, mkdir=mkdir, sync=sync is not None) as f:
+        _write(lf, f, codec, errors, options)
 
+
+@contextmanager
+def replacing(path: str | Path, *, mkdir: bool, sync: bool) -> Iterator[IO[bytes]]:
+    """Open a temporary file, which replaces `path` if there has been no error."""
+    target = Path(os.path.realpath(os.path.expanduser(path)))
+    if mkdir:
+        target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         with open(temporary, "xb") as f:
-            _write(lf, f, codec, errors, options)
-            if sync is not None:
+            yield f
+            if sync:
                 f.flush()
                 os.fsync(f.fileno())
         if target.exists():
@@ -165,6 +173,8 @@ def _write(
             out = stack.enter_context(
                 gzip.GzipFile(filename="", mode="wb", fileobj=f, compresslevel=level)
             )
+            # Without this, gzip would compress on one thread
+            out.compress = ParallelDeflate(level)
         elif compression == "zstd":
             out = stack.enter_context(_zstd_file(f, level))
         elif compression != "uncompressed":

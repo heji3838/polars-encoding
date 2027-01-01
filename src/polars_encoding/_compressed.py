@@ -1,15 +1,19 @@
-"""Lazily read compressed CSV files, including those inside zip archives."""
+"""Read and write compressed CSV files, including those inside zip archives."""
 
 from __future__ import annotations
 
+import time
+import zipfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, cast
 
 import polars as pl
 
+from polars_encoding._deflate import ParallelDeflate
 from polars_encoding._scan import Opener, is_compressed, register, scan_csv_encoding
+from polars_encoding._sink import replacing, sink_csv_encoding
 from polars_encoding._zip_members import ZipMember, expand_source, find_members
 
 # Options that decide the types. Once decided, they are passed on as `schema`
@@ -20,6 +24,8 @@ _TYPING = (
     "infer_schema_length",
     "infer_schema_files",
 )
+
+_FORMATS = {".zip": "zip", ".gz": "gzip", ".zst": "zstd", ".zstd": "zstd"}
 
 
 @dataclass(frozen=True)
@@ -172,6 +178,99 @@ def _scan_with_paths(
     if index_name is not None:
         lf = lf.with_row_index(index_name, index_offset)
     return lf
+
+
+def sink_csv_compressed(
+    lf: pl.LazyFrame | pl.DataFrame,
+    path: str | Path,
+    *,
+    member: str | None = None,
+    compression_level: int | None = None,
+    encoding: str = "utf8",
+    **options: Any,
+) -> None:
+    """
+    Write a compressed CSV file.
+
+    The extension of `path` decides the format: `.zip`, `.gz` (gzip), or `.zst` or
+    `.zstd` (zstd).
+
+    Apart from the parameters below, this takes the same options as
+    :func:`sink_csv_encoding`.
+
+    Parameters
+    ----------
+    lf
+        The data to write.
+    path
+        The path of the compressed file. An existing file is replaced, and a zip archive
+        then contains only the new CSV file.
+    member
+        For zip archives, the name of the file inside the archive. By default, this is
+        the name of the archive with the extension `.csv`.
+    compression_level
+        The level of compression, from 0 to 9 for zip and gzip. Higher levels are slower
+        and give smaller files.
+    encoding
+        The encoding of the CSV file. See :func:`sink_csv_encoding`.
+    options
+        Options of :meth:`polars.LazyFrame.sink_csv`. `compression` and
+        `check_extension` are not supported.
+
+    Notes
+    -----
+    zstd requires Python 3.14 or later, unless the encoding is UTF-8.
+
+    Examples
+    --------
+    >>> sink_csv_compressed(lf, "data.zip", encoding="cp932")  # doctest: +SKIP
+    >>> sink_csv_compressed(lf, "data.csv.gz", encoding="cp932")  # doctest: +SKIP
+    """
+    for name in ("compression", "check_extension"):
+        if name in options:
+            msg = f"{name} is not supported: the extension of the path decides"
+            raise ValueError(msg)
+    path = Path(path)
+    compression = _FORMATS.get(path.suffix.lower())
+    if compression is None:
+        msg = f"the extension must be .zip, .gz, .zst or .zstd: {path}"
+        raise ValueError(msg)
+    if compression != "zip":
+        if member is not None:
+            msg = "member can only be used with zip archives"
+            raise ValueError(msg)
+        sink_csv_encoding(
+            lf,
+            path,
+            encoding=encoding,
+            compression=compression,
+            compression_level=compression_level,
+            check_extension=False,
+            **options,
+        )
+        return
+
+    if member is None:
+        member = path.stem.removesuffix(".csv") + ".csv"
+    elif not member or member.endswith(("/", "\\")):
+        msg = f"member must be the name of a file, not {member!r}"
+        raise ValueError(msg)
+    if compression_level is not None and not 0 <= compression_level <= 9:
+        msg = f"compression_level must be from 0 to 9, not {compression_level}"
+        raise ValueError(msg)
+    info = zipfile.ZipInfo(member, time.localtime()[:6])
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.external_attr = 0o644 << 16  # permissions when extracted on macOS or Linux
+    mkdir, sync = options.pop("mkdir", False), options.pop("sync_on_close", None)
+    with (
+        replacing(path, mkdir=mkdir, sync=sync is not None) as f,
+        zipfile.ZipFile(f, "w") as archive,
+        # The size is not known yet, and may be more than 4 GB
+        archive.open(info, "w", force_zip64=True) as out,
+    ):
+        # Without this, zipfile would compress on one thread
+        cast(Any, out)._compressor = ParallelDeflate(compression_level)
+        sink_csv_encoding(lf, out, encoding=encoding, **options)
 
 
 def _needed_columns(
