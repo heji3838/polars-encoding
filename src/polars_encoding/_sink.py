@@ -19,6 +19,8 @@ from typing import IO, Any
 
 import polars as pl
 
+from polars_encoding import _encodings
+from polars_encoding._rust import BadCharacter
 from polars_encoding._scan import parse_encoding
 
 _PARAMS = inspect.signature(pl.LazyFrame.sink_csv).parameters
@@ -59,8 +61,9 @@ def sink_csv_encoding(
     `path` only when everything has been written. If writing fails, an existing file
     is left as it was. It is also safe to write to the file that is being read.
 
-    Python's cp932 writes the wave dash (U+301C) as the fullwidth tilde (U+FF5E), so
-    it does not come back as the same character.
+    Most encodings are converted by `encoding_rs`, which follows the Encoding Standard.
+    In cp932, it does not have the wave dash (U+301C), or the user-defined characters
+    (U+E000 to U+E757), which can be read but not written.
 
     Examples
     --------
@@ -197,36 +200,63 @@ class _Transcoder(io.RawIOBase):
     def __init__(self, out: IO[bytes], codec: str, errors: str, end: str) -> None:
         self.out = out
         self.codec = codec
+        self.replace = errors == "replace"
         self.end = end
         self.line = 1
         self.error: Exception | None = None
-        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        # The encoding decides whether Rust or Python converts, for the whole file
+        self.encoding = _encodings.find(codec)
+        self.pending = b""  # the start of a character that was cut
         self.encoder = codecs.getincrementalencoder(codec)(errors)
 
     def writable(self) -> bool:
         return True
 
     def write(self, data: Any, /) -> int:
-        raw = bytes(data)
-        text = self.decoder.decode(raw)
+        raw = self.pending + bytes(data)
+        end = _last_character_end(raw)
+        raw, self.pending = raw[:end], raw[end:]
         try:
-            self.out.write(self.encoder.encode(text))
+            if self.encoding is not None:
+                out, lines = self.encoding.encode(
+                    raw, self.replace, self.end.encode(), _encodings.WRITE_THREADS
+                )
+            else:
+                out = self.encoder.encode(raw.decode())
+                lines = raw.count(self.end.encode())
+            self.out.write(out)
+        except BadCharacter as e:
+            self.error = self._error(raw[: e.args[0]].decode(), raw[e.args[0] :])
+            raise self.error from None
         except UnicodeEncodeError as e:
-            bad = e.object[e.start]
-            line = self.line + e.object.count(self.end, 0, e.start)
-            before = e.object[max(e.start - 10, 0) : e.start]
-            msg = (
-                f"line {line} of the output: {self.codec} has no character {bad!r} "
-                f"(U+{ord(bad):04X}), found after {before!r}. Use "
-                f'encoding="{self.codec}-lossy" to replace such characters with "?".'
-            )
-            self.error = pl.exceptions.ComputeError(msg)
+            self.error = self._error(e.object[: e.start], e.object[e.start :].encode())
             raise self.error from e
         except Exception as e:
             self.error = e
             raise
-        self.line += text.count(self.end)
-        return len(raw)
+        self.line += lines
+        return len(data)
+
+    def _error(self, before: str, rest: bytes) -> pl.exceptions.ComputeError:
+        bad = rest[:4].decode(errors="ignore")[0]
+        return pl.exceptions.ComputeError(
+            f"line {self.line + before.count(self.end)} of the output: {self.codec} "
+            f"has no character {bad!r} (U+{ord(bad):04X}), found after "
+            f'{before[-10:]!r}. Use encoding="{self.codec}-lossy" to replace such '
+            'characters with "?".'
+        )
 
     def finish(self) -> None:
         self.out.write(self.encoder.encode("", final=True))
+
+
+def _last_character_end(raw: bytes) -> int:
+    """Return where the last complete UTF-8 character ends."""
+    for i in range(1, min(len(raw), 3) + 1):
+        byte = raw[-i]
+        if byte >= 0xC0:  # the first byte of a character of 2 to 4 bytes
+            size = 2 if byte < 0xE0 else 3 if byte < 0xF0 else 4
+            return len(raw) - i if size > i else len(raw)
+        if byte < 0x80:
+            break
+    return len(raw)

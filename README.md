@@ -80,13 +80,13 @@ A query with a filter and a group-by on a file of 8 million rows (627 MB in cp93
 | `scan_csv_encoding(encoding="cp932")` | 0.7 s | 0.37 GB |
 | `sink_csv` (writing UTF-8) | 0.3 s | 0.25 GB |
 | `write_csv()`, then encode as cp932 | 2.8 s | 1.4 GB |
-| `sink_csv_encoding(encoding="cp932")` | 1.6 s | 0.26 GB |
+| `sink_csv_encoding(encoding="cp932")` | 1.0 s | 0.26 GB |
 
 If you read the same file many times, converting it to UTF-8 or Parquet once is faster.
 
 ## How it works
 
-The file is read in pieces. Each piece is decoded, cut at a row boundary and passed to `pl.scan_csv`, so parsing and type inference are done by Polars itself. For most encodings, the text is converted in parallel by Rust, with tables made from Python's `codecs`, so the result is the same as in Python. Writing, and some encodings such as `euc_jp`, `utf-16` and `iso2022_jp`, use `codecs` directly, which is slower. It uses the [IO plugins](https://docs.pola.rs/user-guide/plugins/io_plugins/) of Polars, which are marked as unstable. The tests compare the results with those of `pl.scan_csv` and `sink_csv` on the same data in UTF-8.
+The file is read in pieces. Each piece is decoded, cut at a row boundary and passed to `pl.scan_csv`, so parsing and type inference are done by Polars itself. For most encodings, the text is converted in parallel by [`encoding_rs`](https://github.com/hsivonen/encoding_rs), so a few characters are treated differently from Python. Encodings that it does not have, or that cannot be converted in parts, such as `cp437`, `utf-16` and `iso2022_jp`, use Python's `codecs`, which is slower. It uses the [IO plugins](https://docs.pola.rs/user-guide/plugins/io_plugins/) of Polars, which are marked as unstable. The tests compare the results with those of `pl.scan_csv` and `sink_csv` on the same data in UTF-8.
 
 ## License
 

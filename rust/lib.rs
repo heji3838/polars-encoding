@@ -1,5 +1,8 @@
-//! Converts text to UTF-8 with tables that are made from Python's own codecs.
+//! Converts text to and from UTF-8 with `encoding_rs`, on several threads, and cuts CSV
+//! text at the end of a row.
 
+use encoding_rs::{DecoderResult, EncoderResult};
+use memchr::memmem::Finder;
 use memchr::{memchr_iter, memrchr};
 use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
@@ -9,177 +12,219 @@ use pyo3::types::PyBytes;
 use std::mem::MaybeUninit;
 use std::thread;
 
-/// UTF-8 bytes, with the length in the last byte. Length 0 means a bad byte. In a pair,
-/// only the first byte is bad.
-type Entry = [u8; 8];
-const LEN: usize = 7;
+/// Less work than this is not worth another thread
 const MIN_PART: usize = 1 << 19;
-
-#[pyclass(frozen)]
-struct Decoder {
-    single: Vec<Entry>,
-    /// For each first byte, the index of its 256 entries in `pairs`, or 0
-    lead: [usize; 256],
-    pairs: Vec<Entry>,
-    ascii: bool,
-}
 
 create_exception!(
     _rust,
-    BadByte,
+    BadBytes,
     PyValueError,
-    "Has the number of lines before the byte, and the byte."
+    "Has the number of lines before the bytes, and the bytes."
+);
+create_exception!(
+    _rust,
+    BadCharacter,
+    PyValueError,
+    "Has the position of the character in the UTF-8 text."
 );
 
-const REPLACEMENT: &[u8] = "\u{fffd}".as_bytes();
+/// An encoding in which bytes below 0x30 are always characters of their own.
+#[pyclass(frozen)]
+struct Encoding(&'static encoding_rs::Encoding);
 
-enum Stop {
-    End,
-    /// The input ends after the first byte of a pair
-    Incomplete,
-    Bad(u8),
+struct Part {
+    text: String,
+    quotes: usize,
+    lines: usize,
 }
 
-fn entry(text: &str) -> PyResult<Entry> {
-    let b = text.as_bytes();
-    if b.len() > LEN {
-        return Err(PyValueError::new_err("text is too long"));
+struct Converted {
+    parts: Vec<Part>,
+    /// The bytes at the end that may be cut inside a character
+    pending: Vec<u8>,
+}
+
+/// Whether a byte is never part of a longer character. In gb18030, the digits can be.
+fn is_boundary(byte: &u8) -> bool {
+    matches!(byte, 0..=0x2f | 0x3a..=0x3f)
+}
+
+/// Cut after bytes that are characters of their own.
+fn split_bytes(src: &[u8], threads: usize) -> Vec<&[u8]> {
+    let size = (src.len() / threads.max(1)).max(MIN_PART);
+    let mut parts = Vec::new();
+    let mut rest = src;
+    while rest.len() > size {
+        let Some(at) = rest[size..].iter().position(is_boundary) else {
+            break;
+        };
+        let (part, next) = rest.split_at(size + at + 1);
+        parts.push(part);
+        rest = next;
     }
-    let mut e = [0; 8];
-    e[..b.len()].copy_from_slice(b);
-    e[LEN] = b.len() as u8;
-    Ok(e)
+    parts.push(rest);
+    parts
 }
 
-impl Decoder {
-    fn run(&self, src: &[u8], replace: bool) -> (Vec<u8>, Stop) {
-        let mut out: Vec<u8> = Vec::with_capacity(src.len() + src.len() / 2 + 64);
-        let mut i = 0;
-        while i < src.len() {
-            if self.ascii {
-                let start = i;
-                while let Some(w) = src.get(i..i + 8) {
-                    if u64::from_ne_bytes(w.try_into().unwrap()) & 0x8080_8080_8080_8080 != 0 {
-                        break;
-                    }
-                    i += 8;
+impl Encoding {
+    /// Decode whole characters. An error has the text before the bad bytes.
+    fn decode_part(&self, src: &[u8], replace: bool) -> Result<String, (String, Vec<u8>)> {
+        let mut decoder = self.0.new_decoder_without_bom_handling();
+        let mut out = String::with_capacity(src.len() + src.len() / 2 + 16);
+        let mut at = 0;
+        loop {
+            let (result, read) =
+                decoder.decode_to_string_without_replacement(&src[at..], &mut out, true);
+            at += read;
+            match result {
+                DecoderResult::InputEmpty => return Ok(out),
+                DecoderResult::OutputFull => out.reserve(src.len() - at + 16),
+                DecoderResult::Malformed(..) if replace => {
+                    out.reserve(3);
+                    out.push(char::REPLACEMENT_CHARACTER);
                 }
-                while i < src.len() && src[i] < 0x80 {
-                    i += 1;
-                }
-                out.extend_from_slice(&src[start..i]);
-                if i == src.len() {
-                    break;
-                }
-            }
-            // Convert until the next ASCII byte
-            loop {
-                let b = src[i] as usize;
-                let base = self.lead[b];
-                let (e, n) = if base == 0 {
-                    (&self.single[b], 1)
-                } else if let Some(&t) = src.get(i + 1) {
-                    (&self.pairs[base + t as usize], 2)
-                } else {
-                    return (out, Stop::Incomplete);
-                };
-                let len = e[LEN] as usize;
-                if len > 0 {
-                    out.extend_from_slice(e);
-                    out.truncate(out.len() - 8 + len);
-                    i += n;
-                } else if replace {
-                    out.extend_from_slice(REPLACEMENT);
-                    i += 1;
-                } else {
-                    return (out, Stop::Bad(src[i]));
-                }
-                if i >= src.len() || (self.ascii && src[i] < 0x80) {
-                    break;
+                DecoderResult::Malformed(bad, after) => {
+                    let end = at - after as usize;
+                    return Err((out, src[end - bad as usize..end].to_vec()));
                 }
             }
         }
-        (out, Stop::End)
     }
 
-    /// Cut before or after bytes that cannot be inside a pair.
-    fn split<'a>(&self, src: &'a [u8], threads: usize) -> Vec<&'a [u8]> {
-        let size = (src.len() / threads.max(1)).max(MIN_PART);
+    /// Encode, or return the position of a character that the encoding does not have.
+    fn encode_part(&self, text: &str, replace: bool) -> Result<Vec<u8>, usize> {
+        let mut encoder = self.0.new_encoder();
+        let mut out = Vec::with_capacity(text.len() + 16);
+        let mut at = 0;
+        loop {
+            let (result, read) =
+                encoder.encode_from_utf8_to_vec_without_replacement(&text[at..], &mut out, true);
+            at += read;
+            match result {
+                EncoderResult::InputEmpty => return Ok(out),
+                EncoderResult::OutputFull => out.reserve(text.len() - at + 16),
+                EncoderResult::Unmappable(_) if replace => out.push(b'?'),
+                EncoderResult::Unmappable(c) => return Err(at - c.len_utf8()),
+            }
+        }
+    }
+
+    /// Decode up to the last byte that is sure to end a character, or all at the end of
+    /// the file.
+    #[allow(clippy::too_many_arguments)]
+    fn convert(
+        &self,
+        pending: &[u8],
+        src: &[u8],
+        last: bool,
+        replace: bool,
+        eol: u8,
+        quote: Option<u8>,
+        threads: usize,
+    ) -> PyResult<Converted> {
+        let end = if last {
+            src.len()
+        } else {
+            src.iter().rposition(is_boundary).map_or(0, |i| i + 1)
+        };
+        let (now, later) = src.split_at(end);
+        if now.is_empty() && !last {
+            let pending = [pending, later].concat();
+            return Ok(Converted {
+                parts: Vec::new(),
+                pending,
+            });
+        }
+        // Complete what is pending with the start of `src`
+        let first = match now.iter().position(is_boundary) {
+            _ if pending.is_empty() => 0,
+            Some(i) => i + 1,
+            None => now.len(),
+        };
+        let start = [pending, &now[..first]].concat();
+        let mut parts = split_bytes(&now[first..], threads);
+        if !start.is_empty() {
+            parts.insert(0, &start);
+        }
+        parts.retain(|part| !part.is_empty());
+
+        let convert = |part: &[u8]| match self.decode_part(part, replace) {
+            Ok(text) => Ok(Part {
+                quotes: quote.map_or(0, |q| count(text.as_bytes(), q)),
+                lines: count(text.as_bytes(), eol),
+                text,
+            }),
+            Err((text, bad)) => Err((count(text.as_bytes(), eol), bad)),
+        };
+        let done = in_parallel(&parts, convert);
         let mut parts = Vec::new();
-        let mut rest = src;
-        while rest.len() > size {
-            let end = if self.pairs.len() <= 256 {
-                size
-            } else {
-                match rest[size..].iter().position(|&b| b == b'\n') {
-                    Some(p) => size + p + 1,
-                    None => break,
+        let mut lines = 0;
+        for part in done {
+            match part {
+                Ok(part) => {
+                    lines += part.lines;
+                    parts.push(part);
                 }
-            };
-            let (a, b) = rest.split_at(end);
-            parts.push(a);
-            rest = b;
+                Err((before, bad)) => return Err(BadBytes::new_err((lines + before, bad))),
+            }
         }
-        parts.push(rest);
-        parts
+        Ok(Converted {
+            parts,
+            pending: later.to_vec(),
+        })
     }
+}
+
+fn in_parallel<T: Send>(parts: &[&[u8]], f: impl Fn(&[u8]) -> T + Sync) -> Vec<T> {
+    if parts.len() < 2 {
+        return parts.iter().map(|part| f(part)).collect();
+    }
+    thread::scope(|s| {
+        let jobs: Vec<_> = parts.iter().map(|part| s.spawn(|| f(part))).collect();
+        jobs.into_iter().map(|job| job.join().unwrap()).collect()
+    })
 }
 
 #[pymethods]
-impl Decoder {
-    /// `single` has 256 texts, and `pairs` the 256 texts for each first byte. An empty
-    /// text means a bad byte.
-    #[new]
-    fn new(single: Vec<String>, pairs: Vec<(u8, Vec<String>)>) -> PyResult<Self> {
-        let mut d = Decoder {
-            single: single.iter().map(|s| entry(s)).collect::<PyResult<_>>()?,
-            lead: [0; 256],
-            pairs: vec![[0; 8]; 256],
-            ascii: single.len() == 256
-                && single
-                    .iter()
-                    .take(128)
-                    .enumerate()
-                    .all(|(i, s)| s.as_bytes() == [i as u8]),
-        };
-        if single.len() != 256 {
-            return Err(PyValueError::new_err("expected 256 texts"));
-        }
-        for (b, texts) in pairs {
-            if texts.len() != 256 || !texts[b'\n' as usize].is_empty() {
-                return Err(PyValueError::new_err("unexpected pairs"));
-            }
-            d.lead[b as usize] = d.pairs.len();
-            for t in &texts {
-                d.pairs.push(entry(t)?);
-            }
-        }
-        Ok(d)
+impl Encoding {
+    /// Return the encoding with this label of the Encoding Standard. None if it is not
+    /// known, or cannot be converted in parts.
+    #[staticmethod]
+    fn find(label: &str) -> Option<Self> {
+        let encoding = encoding_rs::Encoding::for_label(label.as_bytes())?;
+        let in_parts = encoding.is_ascii_compatible() && encoding != encoding_rs::REPLACEMENT;
+        in_parts.then_some(Encoding(encoding))
     }
 
-    /// Return the UTF-8 text, the first byte of a pair that was cut, and the number of
-    /// lines. Bad bytes raise `BadByte`, or are replaced if `replace` is set.
-    #[allow(clippy::type_complexity)]
+    #[getter]
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    /// Return the UTF-8 text, the bytes that are left for the next call, and the number
+    /// of lines. Bad bytes raise `BadBytes`, or are replaced if `replace` is set.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn decode<'py>(
         &self,
         py: Python<'py>,
         pending: &[u8],
         src: &[u8],
+        last: bool,
         replace: bool,
         eol: u8,
         threads: usize,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>, usize)> {
-        let t = py.detach(|| self.convert(pending, src, replace, eol, None, threads))?;
-        let parts: Vec<&[u8]> = t.parts.iter().map(|p| &p.text[..]).collect();
+        let t = py.detach(|| self.convert(pending, src, last, replace, eol, None, threads))?;
+        let parts: Vec<&[u8]> = t.parts.iter().map(|p| p.text.as_bytes()).collect();
         let lines = t.parts.iter().map(|p| p.lines).sum();
-        Ok((join(py, &parts)?, PyBytes::new(py, t.pending), lines))
+        Ok((join(py, &parts)?, PyBytes::new(py, &t.pending), lines))
     }
 
-    /// Convert and cut at the end of the last complete row.
+    /// Decode and cut at the end of the last complete row.
     ///
-    /// Return `head` and the rows, the text after the rows, the first byte of a pair that
-    /// was cut, the number of lines in the rows, and the number of converted lines. The
-    /// first is empty if there is no complete row.
+    /// Return `head` and the rows, the text after the rows, the bytes that are left for
+    /// the next call, the number of lines in the rows, and the number of converted lines.
+    /// The first is empty if there is no complete row.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn rows<'py>(
         &self,
@@ -199,9 +244,9 @@ impl Decoder {
         usize,
         usize,
     )> {
-        let t = py.detach(|| self.convert(pending, src, replace, eol, quote, threads))?;
+        let t = py.detach(|| self.convert(pending, src, false, replace, eol, quote, threads))?;
         let mut texts: Vec<&[u8]> = vec![left];
-        texts.extend(t.parts.iter().map(|p| &p.text[..]));
+        texts.extend(t.parts.iter().map(|p| p.text.as_bytes()));
         let quotes =
             t.parts.iter().map(|p| p.quotes).sum::<usize>() + quote.map_or(0, |q| count(left, q));
         let converted: usize = t.parts.iter().map(|p| p.lines).sum();
@@ -217,88 +262,55 @@ impl Decoder {
             all.extend(rows);
             join(py, &all)?
         };
-        let pending = PyBytes::new(py, t.pending);
+        let pending = PyBytes::new(py, &t.pending);
         Ok((piece, join(py, &rest)?, pending, lines, converted))
     }
-}
 
-struct Part {
-    text: Vec<u8>,
-    quotes: usize,
-    lines: usize,
-}
-
-struct Converted<'a> {
-    parts: Vec<Part>,
-    pending: &'a [u8],
-}
-
-impl Decoder {
-    fn convert<'a>(
+    /// Return the text in the encoding, and how many times `end` occurs in it. A
+    /// character that the encoding does not have raises `BadCharacter`, or is replaced
+    /// with "?" if `replace` is set.
+    fn encode<'py>(
         &self,
-        pending: &[u8],
-        src: &'a [u8],
+        py: Python<'py>,
+        src: &[u8],
         replace: bool,
-        eol: u8,
-        quote: Option<u8>,
+        end: &[u8],
         threads: usize,
-    ) -> PyResult<Converted<'a>> {
-        let convert = |src: &[u8]| {
-            let (text, stop) = self.run(src, replace);
-            let quotes = quote.map_or(0, |q| count(&text, q));
-            let lines = count(&text, eol);
-            (
-                Part {
-                    text,
-                    quotes,
-                    lines,
-                },
-                stop,
-            )
+    ) -> PyResult<(Bound<'py, PyBytes>, usize)> {
+        let finder = Finder::new(end);
+        let convert = |part: &[u8]| -> PyResult<(Vec<u8>, usize)> {
+            let text =
+                std::str::from_utf8(part).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let out = self.encode_part(text, replace).map_err(|at| {
+                let start = part.as_ptr() as usize - src.as_ptr() as usize;
+                BadCharacter::new_err(start + at)
+            })?;
+            Ok((out, finder.find_iter(part).count()))
         };
-        let mut done = Vec::new();
-        let mut rest = src;
-        if let (Some(&a), Some(&b)) = (pending.first(), src.first()) {
-            if self.pairs[self.lead[a as usize] + b as usize][LEN] > 0 {
-                done.push(convert(&[a, b]));
-                rest = &src[1..];
-            } else if replace {
-                let text = REPLACEMENT.to_vec();
-                let part = Part {
-                    text,
-                    quotes: 0,
-                    lines: 0,
-                };
-                done.push((part, Stop::End));
-            } else {
-                return Err(BadByte::new_err((0, vec![a])));
-            }
-        }
-        let cut = self.split(rest, threads);
-        if cut.len() == 1 {
-            done.push(convert(cut[0]));
-        } else {
-            thread::scope(|s| {
-                let jobs: Vec<_> = cut.iter().map(|p| s.spawn(|| convert(p))).collect();
-                done.extend(jobs.into_iter().map(|j| j.join().unwrap()));
-            });
-        }
-        let mut parts: Vec<Part> = Vec::new();
-        let mut pending: &[u8] = &[];
-        for (part, stop) in done {
-            parts.push(part);
-            match stop {
-                Stop::End => {}
-                // Only the last part can end like this, as the others end with a newline
-                Stop::Incomplete => pending = &rest[rest.len() - 1..],
-                Stop::Bad(byte) => {
-                    let lines: usize = parts.iter().map(|p| p.lines).sum();
-                    return Err(BadByte::new_err((lines, vec![byte])));
-                }
-            }
-        }
-        Ok(Converted { parts, pending })
+        let done = py.detach(|| in_parallel(&split_lines(src, &finder, threads), convert));
+        // If several parts have errors, this raises the first
+        let done = done.into_iter().collect::<PyResult<Vec<_>>>()?;
+        let parts: Vec<&[u8]> = done.iter().map(|(out, _)| &out[..]).collect();
+        let lines = done.iter().map(|(_, lines)| lines).sum();
+        Ok((join(py, &parts)?, lines))
     }
+}
+
+/// Cut after line ends, which are also the end of a character.
+fn split_lines<'a>(src: &'a [u8], end: &Finder, threads: usize) -> Vec<&'a [u8]> {
+    let size = (src.len() / threads.max(1)).max(MIN_PART / 4);
+    let mut parts = Vec::new();
+    let mut rest = src;
+    while rest.len() > size && !end.needle().is_empty() {
+        let Some(at) = end.find(&rest[size..]) else {
+            break;
+        };
+        let (part, next) = rest.split_at(size + at + end.needle().len());
+        parts.push(part);
+        rest = next;
+    }
+    parts.push(rest);
+    parts
 }
 
 fn count(text: &[u8], byte: u8) -> usize {
@@ -389,6 +401,7 @@ fn join<'py>(py: Python<'py>, texts: &[&[u8]]) -> PyResult<Bound<'py, PyBytes>> 
 
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("BadByte", m.py().get_type::<BadByte>())?;
-    m.add_class::<Decoder>()
+    m.add("BadBytes", m.py().get_type::<BadBytes>())?;
+    m.add("BadCharacter", m.py().get_type::<BadCharacter>())?;
+    m.add_class::<Encoding>()
 }

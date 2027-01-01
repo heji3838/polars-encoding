@@ -20,8 +20,8 @@ from typing import IO, Any
 import polars as pl
 from polars.io.plugins import register_io_source
 
-from polars_encoding import _fast
-from polars_encoding._rust import BadByte
+from polars_encoding import _encodings
+from polars_encoding._rust import BadBytes
 
 Opener = Callable[[], IO[bytes]]
 Source = str | Path | Opener
@@ -522,8 +522,8 @@ class _Text:
         self.eol = eol
         self.label = label
         self.line = 1  # line of the file where the next block starts
-        self.fast = _fast.decoder(codec) if len(eol) == 1 else None
-        self.pending = b""  # for Rust, the first byte of a pair that was cut
+        self.encoding = _encodings.find(codec) if len(eol) == 1 else None
+        self.pending = b""  # for Rust, bytes that may be cut inside a character
         self.decoder = codecs.getincrementaldecoder(codec)(errors)
 
     def rows(
@@ -534,10 +534,10 @@ class _Text:
         Return `head` and the rows, the text after them, and the number of lines. None
         if Rust cannot do this.
         """
-        if self.fast is None or not raw:
+        if self.encoding is None or not raw:
             return None
         try:
-            piece, left, self.pending, lines, converted = self.fast.rows(
+            piece, left, self.pending, lines, converted = self.encoding.rows(
                 head,
                 left,
                 self.pending,
@@ -545,28 +545,27 @@ class _Text:
                 self.replace,
                 self.eol[0],
                 quote[0] if quote else None,
-                _fast.THREADS,
+                _encodings.READ_THREADS,
             )
-        except BadByte as e:
+        except BadBytes as e:
             raise self._error(*e.args) from None
         self.line += converted
         return piece, left, lines
 
     def convert(self, raw: bytes) -> bytes:
         """Convert a block. An empty block means that the file has ended."""
-        if self.fast is None:
+        if self.encoding is None:
             return self._convert_in_python(raw)
-        if not raw:
-            if not self.pending:
-                return b""
-            if not self.replace:
-                raise self._error(0, self.pending)
-            return "\ufffd".encode()
         try:
-            out, self.pending, lines = self.fast.decode(
-                self.pending, raw, self.replace, self.eol[0], _fast.THREADS
+            out, self.pending, lines = self.encoding.decode(
+                self.pending,
+                raw,
+                not raw,
+                self.replace,
+                self.eol[0],
+                _encodings.READ_THREADS,
             )
-        except BadByte as e:
+        except BadBytes as e:
             raise self._error(*e.args) from None
         self.line += lines
         return out

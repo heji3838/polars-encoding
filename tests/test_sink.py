@@ -12,7 +12,7 @@ import polars as pl
 import pytest
 from helpers import attempt
 
-from polars_encoding import scan_csv_encoding, sink_csv_encoding
+from polars_encoding import _sink, scan_csv_encoding, sink_csv_encoding
 
 LF = pl.LazyFrame(
     {
@@ -45,6 +45,8 @@ def native(lf: pl.LazyFrame, **options: Any) -> str:
         {"include_header": False},
         {"separator": "\t"},
         {"line_terminator": "\r\n"},
+        {"line_terminator": "終\n"},
+        {"line_terminator": ""},
         {"quote_char": "'"},
         {"batch_size": 7},
         {"datetime_format": "%Y年%m月%d日 %H時"},
@@ -64,14 +66,14 @@ def native(lf: pl.LazyFrame, **options: Any) -> str:
 def test_same_as_polars(encoding: str, options: dict[str, Any], tmp_path: Path) -> None:
     path = tmp_path / "a.csv"
     sink_csv_encoding(LF, path, encoding=encoding, **options)
-    assert path.read_bytes() == native(LF, **options).encode(encoding)
+    assert path.read_bytes().decode(encoding) == native(LF, **options)
 
 
 def test_other_inputs(tmp_path: Path) -> None:
-    want = native(LF).encode("cp932")
     path = tmp_path / "a.csv"
     sink_csv_encoding(LF.collect(), str(path), encoding="cp932", sync_on_close="all")
-    assert path.read_bytes() == want
+    want = path.read_bytes()
+    assert want.decode("cp932") == native(LF)
     buffer = io.BytesIO()
     sink_csv_encoding(LF, buffer, encoding="cp932")
     assert buffer.getvalue() == want
@@ -104,6 +106,24 @@ def test_round_trip(encoding: str, tmp_path: Path) -> None:
     assert scan_csv_encoding(path, encoding=encoding).collect().equals(lf.collect())
 
 
+@pytest.mark.parametrize("encoding", ["cp932", "cp037", "euc_jp", "utf-16", "gb18030"])
+@pytest.mark.parametrize("size", [1, 2, 3, 5, 100])
+def test_characters_cut_by_polars(encoding: str, size: int) -> None:
+    """Polars may pass text that ends inside a character."""
+    text = "aé,b\r\n\n" if encoding == "cp037" else "ア,b\r\nソ能c\n"
+    if encoding in ("utf-16", "gb18030"):
+        text += "\U0001f600é\n"
+    raw = text.encode()
+    out = io.BytesIO()
+    writer = _sink._Transcoder(out, encoding, "strict", "\n")
+    for i in range(0, len(raw), size):
+        part = raw[i : i + size]
+        assert writer.write(part) == len(part)
+    writer.finish()
+    assert out.getvalue() == text.encode(encoding)
+    assert writer.line == 1 + text.count("\n")
+
+
 def test_include_bom(tmp_path: Path) -> None:
     path = tmp_path / "a.csv"
     sink_csv_encoding(LF, path, include_bom=True)
@@ -124,7 +144,7 @@ def test_compression(
     path = tmp_path / ("a.csv.gz" if kind == "gzip" else "a.csv.zst")
     options: dict[str, Any] = {"compression": kind, "compression_level": level}
     sink_csv_encoding(LF, path, encoding=encoding, **options)
-    assert DECOMPRESS[kind](path.read_bytes()) == native(LF).encode(encoding)
+    assert DECOMPRESS[kind](path.read_bytes()).decode(encoding) == native(LF)
 
 
 @pytest.mark.parametrize("encoding", ["cp932", "utf8"])

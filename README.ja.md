@@ -38,8 +38,8 @@ sink_csv_encoding(lf, "out.csv", encoding="cp932")
 
 ## 挙動
 
-- 文字コードの読み書きには `encoding_rs` を仕様しています。
-- `encoding_rs` が対応していない文字コード（`euc_jp`・`utf-16`・`iso2022_jp` など）は Python 標準の `codecs` にフォールバックします。`codecs` はシングルスレッドで動作するため、Polars のパフォーマンスの律速になります。
+- 文字コードの読み書きには `encoding_rs` を使用しています。
+- `encoding_rs` が対応していない文字コード（`cp437`・`utf-16`・`iso2022_jp` など）は Python 標準の `codecs` にフォールバックします。`codecs` はシングルスレッドで動作するため律速になります。
 - `encoding="cp932-lossy"` のように `-lossy` を付けると、読めない文字を読むときは `U+FFFD`（�）、書くときは `?` に置き換えます。
 - 列の型は、`collect` のときではなく、関数を呼んだときに推定します。
 - クラウド上のファイルと、引数 `extra_columns`、`missing_columns` には対応していません。
@@ -58,7 +58,7 @@ sink_csv_encoding(lf, "out.csv", encoding="cp932")
 | `scan_csv_encoding(encoding="cp932")`   | 0.7 秒 | 0.37GB |
 | `sink_csv`（UTF-8）                     | 0.3 秒 | 0.25GB |
 | `write_csv()` の結果を cp932 に変換する | 2.8 秒 | 1.4GB  |
-| `sink_csv_encoding(encoding="cp932")`   | 1.6 秒 | 0.26GB |
+| `sink_csv_encoding(encoding="cp932")`   | 1.0 秒 | 0.26GB |
 
 
 ## ライセンス

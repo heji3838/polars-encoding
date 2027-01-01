@@ -1,11 +1,19 @@
-class BadByte(ValueError): ...
+class BadBytes(ValueError): ...
+class BadCharacter(ValueError): ...
 
-class Decoder:
-    def __new__(
-        cls, single: list[str], pairs: list[tuple[int, list[str]]]
-    ) -> Decoder: ...
+class Encoding:
+    @staticmethod
+    def find(label: str) -> Encoding | None: ...
+    @property
+    def name(self) -> str: ...
     def decode(
-        self, pending: bytes, src: bytes, replace: bool, eol: int, threads: int
+        self,
+        pending: bytes,
+        src: bytes,
+        last: bool,
+        replace: bool,
+        eol: int,
+        threads: int,
     ) -> tuple[bytes, bytes, int]: ...
     def rows(
         self,
@@ -18,3 +26,6 @@ class Decoder:
         quote: int | None,
         threads: int,
     ) -> tuple[bytes, bytes, bytes, int, int]: ...
+    def encode(
+        self, src: bytes, replace: bool, end: bytes, threads: int
+    ) -> tuple[bytes, int]: ...
